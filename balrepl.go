@@ -22,6 +22,9 @@ import (
 // Source is code to evaluate.
 type Source struct {
 	Text string
+	// File is the name of the file that Text is from. If set, Text is evaluated
+	// as a whole file: order does not matter, and main is skipped.
+	File string
 }
 
 // Session evaluates inputs in order. It is safe for concurrent use.
@@ -51,15 +54,15 @@ func (s *Session) Eval(ctx context.Context, src Source) (Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	items, err := syntax.Split(src.Text)
-	if err != nil {
-		return Result{}, &CompileError{Diagnostics: []Diagnostic{{Message: err.Error()}}}
+	e := evaluation{engine: s.engine, file: src.File, input: src.Text, state: s.state.Clone()}
+	var err error
+	if src.File != "" {
+		err = inFile(src.File, e.evalFile(ctx))
+	} else {
+		err = e.evalPrompt(ctx)
 	}
-	e := evaluation{engine: s.engine, input: src.Text, state: s.state.Clone()}
-	for _, group := range groups(e.state, items) {
-		if err := e.eval(ctx, group); err != nil {
-			return Result{}, err
-		}
+	if err != nil {
+		return Result{}, err
 	}
 	s.state = e.state
 	return e.result, nil
@@ -92,8 +95,7 @@ func (s *Session) Restore(snapshot []byte) error {
 }
 
 // Imports get their own group: an unused one hides other errors.
-func groups(st engine.State, items []syntax.Item) [][]syntax.Item {
-	shared := engine.Shared(st, items)
+func groups(items []syntax.Item, shared map[string]bool) [][]syntax.Item {
 	var result [][]syntax.Item
 	declared := make(map[string]bool)
 	var last syntax.Item
@@ -118,9 +120,78 @@ func phase(item syntax.Item) syntax.Kind { return min(item.Kind, syntax.Variable
 
 type evaluation struct {
 	engine *engine.Engine
+	file   string
 	input  string
 	state  engine.State
 	result Result
+}
+
+func (e *evaluation) evalPrompt(ctx context.Context) error {
+	items, err := syntax.Split(e.input)
+	if err != nil {
+		return &CompileError{Diagnostics: []Diagnostic{{Message: err.Error()}}}
+	}
+	return e.evalGroups(ctx, groups(items, engine.Shared(e.state, items)))
+}
+
+func (e *evaluation) evalFile(ctx context.Context) error {
+	items, skippedMain, err := syntax.SplitFile(e.input)
+	if err != nil {
+		return e.fileError(err)
+	}
+	var names []string
+	for _, item := range items {
+		if item.Kind != syntax.Import {
+			names = append(names, item.Name)
+		}
+	}
+	users := e.state.Release(e.file, names)
+	err = e.evalGroups(ctx, groups(items, nil))
+	if err == nil {
+		e.state.Add(users)
+		if len(users.Decls)+len(users.Vars) > 0 {
+			err = e.engine.Check(engine.Render(e.state, "", nil, true).Source)
+		}
+	}
+	if ce, ok := errors.AsType[*CompileError](err); ok {
+		for _, notice := range e.result.Notices {
+			ce.Diagnostics = append(ce.Diagnostics, Diagnostic{Message: notice})
+		}
+	}
+	if skippedMain {
+		e.notice("main() was skipped")
+	}
+	return err
+}
+
+func (e *evaluation) fileError(err error) error {
+	if unsupported, ok := errors.AsType[*syntax.Error](err); ok {
+		line, column := engine.Position(e.input, unsupported.Offset)
+		return &CompileError{Diagnostics: []Diagnostic{{Message: unsupported.Message, Line: line, Column: column}}}
+	}
+	whole := engine.Source{Text: e.input, Input: e.input, Segments: []engine.Segment{{End: len(e.input)}}}
+	if err := e.engine.Check(whole); err != nil {
+		return err
+	}
+	return &CompileError{Diagnostics: []Diagnostic{{Message: err.Error()}}}
+}
+
+func inFile(name string, err error) error {
+	if ce, ok := errors.AsType[*CompileError](err); ok {
+		for i := range ce.Diagnostics {
+			ce.Diagnostics[i].File = name
+		}
+	}
+	return err
+}
+
+func (e *evaluation) evalGroups(ctx context.Context, groups [][]syntax.Item) error {
+	for _, group := range groups {
+		if err := e.eval(ctx, group); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *evaluation) eval(ctx context.Context, items []syntax.Item) error {
@@ -137,6 +208,7 @@ func (e *evaluation) eval(ctx context.Context, items []syntax.Item) error {
 			if item.Kind == syntax.Import {
 				e.state.SetImport(source)
 			} else {
+				source.File = e.file
 				e.state.SetDecl(source)
 			}
 		}
@@ -164,7 +236,7 @@ func (e *evaluation) keep(names []string, items []syntax.Item, out *engine.Outpu
 		if j := slices.IndexFunc(items, func(it syntax.Item) bool {
 			return it.Kind == syntax.Variable && engine.SameName(it.Name, name)
 		}); j >= 0 {
-			v.Type, v.Final = items[j].Type, items[j].Final
+			v.Type, v.Final, v.File = items[j].Type, items[j].Final, e.file
 		} else if j := slices.IndexFunc(e.state.Vars, func(v engine.Var) bool { return engine.SameName(v.Name, name) }); j >= 0 {
 			v = e.state.Vars[j]
 		}

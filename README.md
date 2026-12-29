@@ -21,6 +21,8 @@ go install github.com/snelusha/balrepl/cmd/balrepl@latest
 
 The final semicolon is optional, and entering a name again replaces it. Two empty lines submit unfinished input as it is. Ctrl-C clears the input or stops running code, and Ctrl-D quits. Type `:help` for commands.
 
+`:load app.bal` evaluates a file in the current session and keeps its variables and declarations. Loading it again replaces what it declared before. `main` is skipped, and files with `init`, services or listeners are not supported.
+
 Piped input is evaluated without prompts, and the exit code is 1 if any of it fails:
 
 ```sh
@@ -51,6 +53,7 @@ Evaluated code has the full access of your process. This is not a sandbox. Code 
 
 Each input runs as a program of its own, and variables are copied from one to the next.
 
+- An input that fails or is interrupted does not change any variables, even if it was partly done.
 - Objects, clients, functions, streams and errors last only for the input that creates them.
 - Variables that share a list or map become separate copies in the next input.
 - Some readonly, recursive and XML types are not fully kept. Declare variables with a type instead of `var` or `anydata`.

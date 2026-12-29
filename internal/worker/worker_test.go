@@ -131,3 +131,11 @@ func TestNotices(t *testing.T) {
 		t.Errorf("Notices = %q", r.Notices)
 	}
 }
+
+func TestEvalFile(t *testing.T) {
+	c, _ := newTestClient(t)
+	_, err := c.Eval(t.Context(), balrepl.Source{Text: "int x = nope;", File: "app.bal"})
+	if err == nil || err.Error() != "app.bal:1:9: Unknown symbol: nope" {
+		t.Errorf("error = %v", err)
+	}
+}

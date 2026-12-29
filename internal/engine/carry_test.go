@@ -63,7 +63,7 @@ func TestRoundTrip(t *testing.T) {
 
 func TestLiteralRejects(t *testing.T) {
 	e, _ := newTestEngine()
-	st := State{Decls: []NamedSource{{"C", "class C { }"}}}
+	st := State{Decls: []NamedSource{{Name: "C", Text: "class C { }"}}}
 	for src, want := range map[string]string{
 		"C x = new;": "object",
 		"function () returns int x = function () returns int => 1;": "function",
@@ -97,7 +97,7 @@ func TestTypeSource(t *testing.T) {
 		"xml":                                    "xml",
 		"record {| int x; string? s; int o?; |}": "record {| int 'o?; ()|string 's; int 'x; |}",
 	} {
-		st := State{Decls: []NamedSource{{"f", "function f(" + typ + " v) returns " + typ + " => v;"}}}
+		st := State{Decls: []NamedSource{{Name: "f", Text: "function f(" + typ + " v) returns " + typ + " => v;"}}}
 		src := "var x = f(" + sample(typ) + ");"
 		out, _ := evalItems(t, e, st, src)
 		got, ok := TypeSource(out.TypeCtx, out.Locals["x"])
@@ -159,7 +159,7 @@ func TestNarrowing(t *testing.T) {
 func TestVariableVisibleInFunction(t *testing.T) {
 	e, _ := newTestEngine()
 	st := State{
-		Decls: []NamedSource{{"f", "function f() returns int { v += 1; return v; }"}},
+		Decls: []NamedSource{{Name: "f", Text: "function f() returns int { v += 1; return v; }"}},
 		Vars:  []Var{{Name: "v", Type: "int", Literal: "5"}},
 	}
 	out, _ := evalItems(t, e, st, "f()")
@@ -170,7 +170,7 @@ func TestVariableVisibleInFunction(t *testing.T) {
 
 func TestRenderImports(t *testing.T) {
 	e, out := newTestEngine()
-	st := State{Imports: []NamedSource{{"io", "import ballerina/io;"}, {"os", "import ballerina/os;"}}}
+	st := State{Imports: []NamedSource{{Name: "io", Text: "import ballerina/io;"}, {Name: "os", Text: "import ballerina/os;"}}}
 	evalItems(t, e, st, `io:println("os:x")`)
 	if out.String() != "os:x\n" {
 		t.Errorf("output = %q", out)
