@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -363,4 +365,137 @@ func TestVarEmptyList(t *testing.T) {
 	r := newREPL(t)
 	r.eval("var e = [];")
 	r.want("e", "[]")
+}
+
+func (r repl) load(text string) (balrepl.Result, error) {
+	return r.Eval(r.Context(), balrepl.Source{Text: text, File: "app.bal"})
+}
+
+func (r repl) mustLoad(text string) balrepl.Result {
+	r.Helper()
+	result, err := r.load(text)
+	if err != nil {
+		r.Fatalf("load %s: %v", text, err)
+	}
+	return result
+}
+
+func TestLoad(t *testing.T) {
+	r := newREPL(t)
+	r.mustLoad("int x = twice(2);\nfunction twice(int n) returns int { return n * 2; }")
+	r.want("x", "4")
+	r.want("twice(x)", "8")
+}
+
+func TestLoadUsesSession(t *testing.T) {
+	r := newREPL(t)
+	r.eval("int base = 10;")
+	r.mustLoad("int y = base + 1;")
+	r.want("y", "11")
+}
+
+func TestLoadSkipsMain(t *testing.T) {
+	r := newREPL(t)
+	result := r.mustLoad("import ballerina/io;\nint x = 1;\npublic function main() { io:println(\"ran\"); }")
+	if !slices.Equal(result.Notices, []string{"main() was skipped"}) || r.out.Len() != 0 {
+		t.Errorf("notices = %q, output = %q", result.Notices, r.out)
+	}
+	r.want("x", "1")
+}
+
+func TestLoadErrors(t *testing.T) {
+	r := newREPL(t)
+	r.eval("int x = 1;")
+	for src, want := range map[string]string{
+		"int x = 2;\nfunction f() returns int { return nope; }": "app.bal:2:35: Unknown symbol: nope",
+		"int x = 2;\nfunction init() { }":                       "app.bal:2:1: function init is not supported in a loaded file",
+		"int x = 2;\nint z = ;\nint w = 3;":                     "app.bal:2:9: ",
+		"int x = 2;\nfoo();":                                    "app.bal:2:1: ",
+	} {
+		_, err := r.load(src)
+		if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(want, " ") && err.Error() != want {
+			t.Errorf("%q: error = %v, want %q", src, err, want)
+		}
+		r.want("x", "1")
+	}
+}
+
+func TestReload(t *testing.T) {
+	r := newREPL(t)
+	r.mustLoad("type P record {| int a; |};\nP p = {a: 1};\nfunction get(P v) returns int { return v.a; }")
+	r.mustLoad("type P record {| string b; |};\nP p = {b: \"hi\"};\nfunction get(P v) returns string { return v.b; }")
+	r.want("get(p)", `"hi"`)
+}
+
+func TestReloadKeepsUsers(t *testing.T) {
+	r := newREPL(t)
+	const file = "int n = %d;\nfunction f() returns int { return n; }"
+	r.mustLoad(fmt.Sprintf(file, 1))
+	r.eval("function g() returns int { return f() + n; }")
+	r.mustLoad(fmt.Sprintf(file, 5))
+	r.want("g()", "10")
+}
+
+func TestReloadKeepsEnumUsers(t *testing.T) {
+	r := newREPL(t)
+	const file = "int n = 1;\nfunction f() returns int { return n; }\nenum Color { RED }"
+	r.mustLoad(file)
+	r.eval("function g() returns string { return RED; }")
+	r.mustLoad(file)
+	r.want("g()", `"RED"`)
+}
+
+func TestReloadChecksUsersLast(t *testing.T) {
+	r := newREPL(t)
+	r.mustLoad("type P record {| int a; |};\nP p = {a: 1};\nfunction get(P v) returns int { return v.a; }")
+	r.eval("function g() returns int { return get(p); }")
+	r.mustLoad("type P record {| int b; |};\nP p = {b: 2};\nfunction get(P v) returns int { return v.b; }")
+	r.want("g()", "2")
+
+	_, err := r.load("type P record {| int b; |};\nP p = {b: 3};\nfunction get(P v) returns string { return v.b.toString(); }")
+	if err == nil || !strings.HasPrefix(err.Error(), "app.bal: conflicts with g: ") {
+		t.Errorf("error = %v, want a conflict with g", err)
+	}
+	r.want("g()", "2")
+}
+
+func TestReloadDropsRemoved(t *testing.T) {
+	r := newREPL(t)
+	r.mustLoad("type P record {| int a; |};\nint n = 1;\nfunction get(P v) returns int { return v.a; }\nenum Color { RED }\nColor c = RED;")
+	r.eval("n = 2", "int mine = 7;")
+	r.mustLoad("type P record {| int b; |};\nint m = 1;\nfunction fetch(P v) returns int { return v.b; }\nenum Colour { RED }\nColour c = RED;")
+	r.want("fetch({b: 4}) + mine", "11")
+	r.want("c", `"RED"`)
+	for _, name := range []string{"n", "get"} {
+		if got := r.compileError(name).Error(); !strings.Contains(got, "Unknown symbol") {
+			t.Errorf("%s: error = %q", name, got)
+		}
+	}
+}
+
+func TestLoadKeepsObjectsBetweenVariables(t *testing.T) {
+	const class = "class C { function g() returns int => 1; }\nC c = new;\n"
+	for _, rest := range []string{
+		"function f() returns int { return 3; }\nint y = c.g() + f();",
+		"int x = 1;\nfunction useX() returns int => x;\nint y = c.g() + 3;",
+		"int x = 1;\nint y = c.g() + 3;\nfunction useX() returns int => x;",
+	} {
+		r := newREPL(t)
+		r.mustLoad(class + rest)
+		r.want("y", "4")
+	}
+}
+
+func TestLoadLostVariable(t *testing.T) {
+	_, err := newREPL(t).load("class C { }\nC c = new;\nfunction f() returns C { return c; }")
+	if err == nil || !strings.Contains(err.Error(), "Unknown symbol: c") || !strings.Contains(err.Error(), "c was not kept") {
+		t.Errorf("error = %v", err)
+	}
+}
+
+func TestPromptOrder(t *testing.T) {
+	err := newREPL(t).compileError("int x = twice(2);\nfunction twice(int n) returns int { return n * 2; }")
+	if err.Error() != "1:9: Unknown symbol: twice" {
+		t.Errorf("error = %v", err)
+	}
 }

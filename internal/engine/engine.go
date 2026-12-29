@@ -30,15 +30,23 @@ const (
 var ErrInterrupted = errors.New("evaluation interrupted")
 
 type Diagnostic struct {
+	File         string
 	Message      string
 	Line, Column int
 }
 
 func (d Diagnostic) String() string {
-	if d.Line == 0 {
+	position := ""
+	if d.File != "" {
+		position = d.File + ":"
+	}
+	if d.Line != 0 {
+		position += fmt.Sprintf("%d:%d:", d.Line, d.Column)
+	}
+	if position == "" {
 		return d.Message
 	}
-	return fmt.Sprintf("%d:%d: %s", d.Line, d.Column, d.Message)
+	return position + " " + d.Message
 }
 
 type CompileError struct{ Diagnostics []Diagnostic }
@@ -252,9 +260,13 @@ func (s Source) locate(d *Diagnostic, offset int) {
 			d.Message = fmt.Sprintf("conflicts with %s: %s", seg.Owner, d.Message)
 			return
 		}
-		before := s.Input[:min(seg.Origin+offset-seg.Start, len(s.Input))]
-		d.Line = strings.Count(before, "\n") + 1
-		d.Column = len([]rune(before[strings.LastIndexByte(before, '\n')+1:])) + 1
+		d.Line, d.Column = Position(s.Input, seg.Origin+offset-seg.Start)
 		return
 	}
+}
+
+func Position(text string, offset int) (line, column int) {
+	before := text[:min(offset, len(text))]
+	line = strings.Count(before, "\n") + 1
+	return line, len([]rune(before[strings.LastIndexByte(before, '\n')+1:])) + 1
 }

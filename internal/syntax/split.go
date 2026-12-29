@@ -176,7 +176,11 @@ func describe(root *st.ModulePart) (Item, error) {
 		return Item{Kind: Import, Name: importPrefix(imports.Get(0))}, nil
 	}
 	members := root.Members()
-	switch n := members.Get(0).(type) {
+	return describeDeclaration(members.Get(0))
+}
+
+func describeDeclaration(n st.ModuleMemberDeclarationNode) (Item, error) {
+	switch n := n.(type) {
 	case *st.FunctionDefinition:
 		name := n.FunctionName().Text()
 		if bare := Unquote(name); bare == "main" || bare == "init" {
@@ -197,21 +201,24 @@ func describe(root *st.ModulePart) (Item, error) {
 }
 
 func describeVariable(n *st.VariableDeclarationNode) (Item, error) {
-	binding := n.TypedBindingPattern()
+	return describeBinding(n.TypedBindingPattern(), n.Initializer(), n.FinalKeyword() != nil)
+}
+
+func describeBinding(binding *st.TypedBindingPatternNode, initializer st.ExpressionNode, final bool) (Item, error) {
 	capture, ok := binding.BindingPattern().(*st.CaptureBindingPatternNode)
 	if !ok {
 		return Item{}, errDestructuring
 	}
 	name := capture.VariableName().Text()
-	if n.Initializer() == nil {
+	if initializer == nil {
 		return Item{}, fmt.Errorf("variable %s needs an initial value", name)
 	}
 	span := binding.TypeDescriptor().TextRange()
 	return Item{
 		Kind:  Variable,
 		Name:  name,
-		Type:  n.SyntaxTree().TextDocument().String()[span.StartOffset:span.EndOffset],
-		Final: n.FinalKeyword() != nil,
+		Type:  binding.SyntaxTree().TextDocument().String()[span.StartOffset:span.EndOffset],
+		Final: final,
 	}, nil
 }
 

@@ -8,11 +8,15 @@ import (
 	"github.com/snelusha/balrepl/internal/syntax"
 )
 
-type NamedSource struct{ Name, Text string }
+type NamedSource struct {
+	Name, Text string
+	File       string
+}
 
 type Var struct {
 	Name, Type, Setup, Literal string
 	Final                      bool
+	File                       string
 }
 
 type State struct {
@@ -41,6 +45,78 @@ func (st *State) SetVar(v Var) {
 
 func (st *State) DropVar(name string) {
 	st.Vars = slices.DeleteFunc(st.Vars, func(o Var) bool { return SameName(o.Name, name) })
+}
+
+// Release removes what a file replaces, and returns what else used it. Those
+// are removed too, as they could conflict with a half-loaded file.
+func (st *State) Release(file string, names []string) (users State) {
+	gone := make(map[string]bool)
+	for _, name := range names {
+		gone[syntax.Unquote(name)] = true
+	}
+	replaced := func(name, from string) bool {
+		return gone[syntax.Unquote(name)] || from == file
+	}
+	remove := func(name, text string) {
+		gone[syntax.Unquote(name)] = true
+		for _, member := range syntax.EnumMembers(text) {
+			gone[member] = true
+		}
+	}
+	var decls []NamedSource
+	for _, d := range st.Decls {
+		if replaced(d.Name, d.File) {
+			remove(d.Name, d.Text)
+		} else {
+			decls = append(decls, d)
+		}
+	}
+	var vars []Var
+	for _, v := range st.Vars {
+		if replaced(v.Name, v.File) {
+			remove(v.Name, "")
+		} else {
+			vars = append(vars, v)
+		}
+	}
+
+	affected := func(text string) bool {
+		used, _ := syntax.FreeNames(text)
+		for name := range used {
+			if gone[name] {
+				return true
+			}
+		}
+		return false
+	}
+	for found := true; found; {
+		found = false
+		decls = slices.DeleteFunc(decls, func(d NamedSource) bool {
+			if !affected(d.Text) {
+				return false
+			}
+			remove(d.Name, d.Text)
+			users.Decls = append(users.Decls, d)
+			found = true
+			return true
+		})
+		vars = slices.DeleteFunc(vars, func(v Var) bool {
+			if !affected(v.source()) {
+				return false
+			}
+			remove(v.Name, "")
+			users.Vars = append(users.Vars, v)
+			found = true
+			return true
+		})
+	}
+	st.Decls, st.Vars = decls, vars
+	return users
+}
+
+func (st *State) Add(users State) {
+	st.Decls = append(st.Decls, users.Decls...)
+	st.Vars = append(st.Vars, users.Vars...)
 }
 
 func SameName(a, b string) bool { return syntax.Unquote(a) == syntax.Unquote(b) }

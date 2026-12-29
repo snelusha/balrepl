@@ -62,7 +62,7 @@ func Run(ctx context.Context, eval Evaluator, cfg Config) int {
 			pending = ""
 			continue
 		case errors.Is(err, io.EOF):
-			if !l.Interactive && pending != "" && errors.Is(l.submit(ctx, pending), balrepl.ErrInterrupted) {
+			if !l.Interactive && pending != "" && errors.Is(l.submit(ctx, balrepl.Source{Text: pending}), balrepl.ErrInterrupted) {
 				return interruptedCode
 			}
 			return l.exitCode()
@@ -72,7 +72,11 @@ func Run(ctx context.Context, eval Evaluator, cfg Config) int {
 		}
 
 		if command := strings.TrimSpace(line); pending == "" && strings.HasPrefix(command, ":") {
-			if quit := l.command(command); quit {
+			quit, err := l.command(ctx, command)
+			if errors.Is(err, balrepl.ErrInterrupted) && !l.Interactive {
+				return interruptedCode
+			}
+			if quit {
 				return l.exitCode()
 			}
 			continue
@@ -86,7 +90,7 @@ func Run(ctx context.Context, eval Evaluator, cfg Config) int {
 		if (blanks < 2 || !l.Interactive) && balrepl.Incomplete(pending) {
 			continue
 		}
-		err = l.submit(ctx, pending)
+		err = l.submit(ctx, balrepl.Source{Text: pending})
 		pending = ""
 		if errors.Is(err, balrepl.ErrInterrupted) && !l.Interactive {
 			return interruptedCode
@@ -115,10 +119,10 @@ func (l *loop) prompt(continued bool) string {
 	return p
 }
 
-func (l *loop) submit(ctx context.Context, text string) error {
+func (l *loop) submit(ctx context.Context, src balrepl.Source) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
-	reply, err := l.eval.Eval(ctx, balrepl.Source{Text: text})
+	reply, err := l.eval.Eval(ctx, src)
 	if errors.Is(err, balrepl.ErrInterrupted) {
 		fmt.Fprintln(l.Err, "interrupted")
 		return err
@@ -143,22 +147,43 @@ const help = `Enter Ballerina expressions, statements, declarations or imports.
 Unfinished input continues on the next line; two empty lines submit it as it is.
 Ctrl-C clears the input or stops running code. Ctrl-D quits.
 
-  :help   show this help
-  :reset  forget all imports, declarations and variables
-  :quit   quit
+  :help         show this help
+  :load <file>  evaluate a .bal file, except main()
+  :reset        forget all imports, declarations and variables
+  :quit         quit
 `
 
-func (l *loop) command(name string) (quit bool) {
-	switch name {
+func (l *loop) command(ctx context.Context, line string) (quit bool, err error) {
+	if name, _, _ := strings.Cut(strings.ReplaceAll(line, "\t", " "), " "); name == ":load" {
+		return false, l.load(ctx, strings.TrimSpace(line[len(name):]))
+	}
+	switch line {
 	case ":help":
 		fmt.Fprint(l.Out, help)
 	case ":reset":
 		l.eval.Reset()
 	case ":quit":
-		return true
+		return true, nil
 	default:
-		l.failed = true
-		fmt.Fprintf(l.Err, "error: unknown command %s; type :help for help\n", name)
+		l.fail("unknown command %s; type :help for help", line)
 	}
-	return false
+	return false, nil
+}
+
+func (l *loop) load(ctx context.Context, path string) error {
+	if path == "" {
+		l.fail(":load needs a file, as in :load app.bal")
+		return nil
+	}
+	text, err := os.ReadFile(path)
+	if err != nil {
+		l.fail("%v", err)
+		return nil
+	}
+	return l.submit(ctx, balrepl.Source{Text: strings.TrimPrefix(string(text), "\ufeff"), File: path})
+}
+
+func (l *loop) fail(format string, args ...any) {
+	l.failed = true
+	fmt.Fprintf(l.Err, "error: "+format+"\n", args...)
 }
